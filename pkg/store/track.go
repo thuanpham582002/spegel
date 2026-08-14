@@ -42,13 +42,11 @@ func Track(ctx context.Context, store Store, router routing.Router) error {
 }
 
 func handleEvent(ctx context.Context, router routing.Router, event Event) error {
-	if event.Digest == "" {
-		return errors.New("received event with empty digest")
+	key := event.Key()
+	if key == "" {
+		return errors.New("received event with empty routing key")
 	}
-	keys := []string{}
-	if event.Reference != "" {
-		keys = append(keys, event.Reference)
-	}
+	keys := []string{key}
 	switch event.Type {
 	case CreateEvent:
 		err := router.Advertise(ctx, keys)

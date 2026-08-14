@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
 	"github.com/containerd/containerd/v2/client"
@@ -24,6 +25,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/spegel-org/spegel/internal/option"
+	"github.com/spegel-org/spegel/internal/resilient"
 	"github.com/spegel-org/spegel/pkg/httpx"
 	"github.com/spegel-org/spegel/pkg/oci"
 	"github.com/spegel-org/spegel/pkg/store"
@@ -34,8 +36,9 @@ const (
 )
 
 type ContainerdConfig struct {
-	Conn        net.Conn
-	ContentPath string
+	Conn         net.Conn
+	ContentPath  string
+	ImageFilters []oci.Filter
 }
 
 type ContainerdOption = option.Option[ContainerdConfig]
@@ -54,12 +57,20 @@ func WithConnection(conn net.Conn) ContainerdOption {
 	}
 }
 
+func WithImageFilters(filters []oci.Filter) ContainerdOption {
+	return func(c *ContainerdConfig) error {
+		c.ImageFilters = slices.Clone(filters)
+		return nil
+	}
+}
+
 var _ store.Store = &Containerd{}
 
 type Containerd struct {
 	client       *client.Client
 	mediaTypeIdx *lru.Cache[digest.Digest, string]
 	contentPath  string
+	imageFilters []oci.Filter
 }
 
 func NewContainerd(ctx context.Context, socketPath, namespace string, opts ...ContainerdOption) (*Containerd, error) {
@@ -100,6 +111,7 @@ func NewContainerd(ctx context.Context, socketPath, namespace string, opts ...Co
 		client:       client,
 		mediaTypeIdx: mediaTypeIdx,
 		contentPath:  contentPath,
+		imageFilters: slices.Clone(cfg.ImageFilters),
 	}
 	return c, nil
 }
@@ -126,7 +138,8 @@ func (c *Containerd) ListImages(ctx context.Context) ([]oci.Image, error) {
 	for _, cImg := range cImgs {
 		img, err := oci.ParseImage(cImg.Name, oci.WithDigest(cImg.Target.Digest))
 		if err != nil {
-			return nil, err
+			logr.FromContextOrDiscard(ctx).Error(err, "skipping image that cannot be parsed", "image", cImg.Name)
+			continue
 		}
 		if img.Tag != "" {
 			tagDgsts[img.Digest] = img.Tag
@@ -234,26 +247,55 @@ func (c *Containerd) Subscribe(ctx context.Context) ([]string, <-chan store.Even
 
 	subCtx, subCancel := context.WithCancel(ctx)
 	eventCh := make(chan store.Event)
-	eventFilters := []string{`topic~="/images/create|/images/update|/images/delete",event.name~="^.+/"`, `topic~="/content/create"`}
+	eventFilters := []string{`topic~="/images/create|/images/update|/images/delete",event.name~="^.+/"`}
 	envelopeCh, cErrCh := c.client.EventService().Subscribe(subCtx, eventFilters...)
 
-	// Populate the content index.
+	// Resolve an image record by the name containerd actually stores. A tagged
+	// image enriched with its target digest must still be looked up by tag; raw
+	// `ctr images import` does not create a digest-only image name.
+	imageStoreName := func(img oci.Image) string {
+		if tagName, ok := img.TagName(); ok {
+			return tagName
+		}
+		return img.String()
+	}
+
+	// Walk the immutable image graph and return every content digest that Spegel
+	// may serve. The root manifest is included explicitly because images.Walk's
+	// handler reports children, not the descriptor currently being handled.
 	walkFn := func(ctx context.Context, img oci.Image) ([]digest.Digest, error) {
-		cImg, err := c.client.ImageService().Get(ctx, img.Identifier())
+		name := imageStoreName(img)
+		cImg, err := c.client.ImageService().Get(ctx, name)
+		if errors.Is(err, errdefs.ErrNotFound) {
+			return nil, errors.Join(store.ErrNotFound, err)
+		}
 		if err != nil {
 			return nil, err
 		}
-		// TODO: Ignore content that does not exist.
+		if cImg.Target.Digest != img.Digest {
+			return nil, fmt.Errorf("image %q target changed from %s to %s", name, img.Digest, cImg.Target.Digest)
+		}
+		seen := map[digest.Digest]struct{}{img.Digest: {}}
 		dgsts := []digest.Digest{img.Digest}
+		if _, err := c.client.ContentStore().Info(ctx, img.Digest); err != nil {
+			if errors.Is(err, errdefs.ErrNotFound) {
+				return nil, errors.Join(store.ErrNotFound, err)
+			}
+			return nil, err
+		}
 		handler := images.HandlerFunc(func(ctx context.Context, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
 			children, err := images.ChildrenHandler(c.client.ContentStore()).Handle(ctx, desc)
 			if errors.Is(err, errdefs.ErrNotFound) {
-				return nil, nil
+				return nil, errors.Join(store.ErrNotFound, err)
 			}
 			if err != nil {
 				return nil, err
 			}
 			for _, child := range children {
+				if _, ok := seen[child.Digest]; ok {
+					continue
+				}
+				seen[child.Digest] = struct{}{}
 				dgsts = append(dgsts, child.Digest)
 			}
 			return children, nil
@@ -262,7 +304,7 @@ func (c *Containerd) Subscribe(ctx context.Context) ([]string, <-chan store.Even
 		if err != nil {
 			return nil, err
 		}
-		return nil, err
+		return dgsts, nil
 	}
 	idx := NewIndex(walkFn)
 	imgs, err := c.ListImages(ctx)
@@ -270,11 +312,22 @@ func (c *Containerd) Subscribe(ctx context.Context) ([]string, <-chan store.Even
 		subCancel()
 		return nil, nil, err
 	}
+	initial := []string{}
 	for _, img := range imgs {
-		_, err = idx.Walk(ctx, img)
-		if err != nil {
-			subCancel()
-			return nil, nil, err
+		if oci.MatchesFilter(img.Reference, c.imageFilters) {
+			continue
+		}
+		events, walkErr := idx.Walk(ctx, img)
+		if walkErr != nil {
+			// One malformed or partially-garbage-collected image must not make the
+			// whole node registry unavailable. Do not advertise that image.
+			log.Error(walkErr, "skipping image that cannot be indexed", "image", img.String())
+			continue
+		}
+		for _, event := range events {
+			if key := event.Key(); key != "" {
+				initial = append(initial, key)
+			}
 		}
 	}
 
@@ -285,7 +338,10 @@ func (c *Containerd) Subscribe(ctx context.Context) ([]string, <-chan store.Even
 			select {
 			case <-subCtx.Done():
 				return
-			case envelope := <-envelopeCh:
+			case envelope, ok := <-envelopeCh:
+				if !ok {
+					return
+				}
 				events, err := c.handleEvent(subCtx, *envelope, idx)
 				if err != nil {
 					log.Error(err, "error when handling containerd event")
@@ -309,18 +365,6 @@ func (c *Containerd) Subscribe(ctx context.Context) ([]string, <-chan store.Even
 		}
 	}()
 
-	initial := []string{}
-	// for dgst := range idx.contentImageIdx {
-	// 	initial = append(initial, dgst.String())
-	// }
-	// for img := range idx.imageContentIdx {
-	// 	tagName, ok := img.TagName()
-	// 	if !ok {
-	// 		continue
-	// 	}
-	// 	initial = append(initial, tagName)
-	// }
-
 	return initial, eventCh, nil
 }
 
@@ -333,63 +377,55 @@ func (c *Containerd) handleEvent(ctx context.Context, envelope events.Envelope, 
 		return nil, fmt.Errorf("failed to unmarshal envelope event: %w", err)
 	}
 	switch e := evt.(type) {
-	case *eventtypes.ContentCreate:
-		dgst := digest.Digest(e.GetDigest())
-		return []store.Event{{Type: store.CreateEvent, Digest: dgst}}, nil
 	case *eventtypes.ImageCreate:
-		img, err := oci.ParseImage(e.GetName(), oci.AllowTagOnly())
-		if err != nil {
-			return nil, err
-		}
-		if img.Digest == "" {
-			cImg, err := c.client.GetImage(ctx, img.String())
-			if err != nil {
-				return nil, err
-			}
-			img.Digest = cImg.Target().Digest
-		}
-		events, err := idx.Walk(ctx, img)
-		if err != nil {
-			return nil, err
-		}
-		return events, nil
+		return c.indexImageEvent(ctx, e.GetName(), idx)
 	case *eventtypes.ImageUpdate:
-		img, err := oci.ParseImage(e.GetName(), oci.AllowTagOnly())
-		if err != nil {
-			return nil, err
-		}
-		if img.Digest == "" {
-			cImg, err := c.client.GetImage(ctx, img.String())
-			if err != nil {
-				return nil, err
-			}
-			img.Digest = cImg.Target().Digest
-		}
-		events, err := idx.Walk(ctx, img)
-		if err != nil {
-			return nil, err
-		}
-		return events, nil
+		return c.indexImageEvent(ctx, e.GetName(), idx)
 	case *eventtypes.ImageDelete:
 		img, err := oci.ParseImage(e.GetName(), oci.AllowTagOnly())
 		if err != nil {
 			return nil, err
 		}
-		if img.Digest == "" {
-			cImg, err := c.client.GetImage(ctx, img.String())
-			if err != nil {
-				return nil, err
-			}
-			img.Digest = cImg.Target().Digest
-		}
-		events, err := idx.Remove(ctx, img)
-		if err != nil {
-			return nil, err
-		}
-		return events, nil
+		// ImageDelete is emitted after the image metadata record is removed, so
+		// digest enrichment must come from the in-memory index, not ImageService.Get.
+		return idx.Remove(ctx, img)
 	default:
 		return nil, fmt.Errorf("unsupported event type %T", evt)
 	}
+}
+
+func (c *Containerd) indexImageEvent(ctx context.Context, name string, idx *Index) ([]store.Event, error) {
+	img, err := oci.ParseImage(name, oci.AllowTagOnly())
+	if err != nil {
+		return nil, err
+	}
+	if oci.MatchesFilter(img.Reference, c.imageFilters) {
+		return nil, nil
+	}
+	return resilient.RetryValue(
+		ctx,
+		10,
+		resilient.BackoffDelay(10*time.Millisecond, 250*time.Millisecond),
+		func(ctx context.Context) ([]store.Event, error) {
+			resolved := img
+			if resolved.Digest == "" {
+				cImg, err := c.client.ImageService().Get(ctx, name)
+				if errors.Is(err, errdefs.ErrNotFound) {
+					return nil, errors.Join(store.ErrNotFound, err)
+				}
+				if err != nil {
+					return nil, resilient.Unrecoverable(err)
+				}
+				resolved.Digest = cImg.Target.Digest
+			}
+			events, err := idx.Walk(ctx, resolved)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return nil, resilient.Unrecoverable(err)
+			}
+			return events, err
+		},
+		resilient.WithLastErrorOnly(),
+	)
 }
 
 func getContentPath(ctx context.Context, client *client.Client) (string, error) {

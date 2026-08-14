@@ -157,26 +157,26 @@ func TestContainerdPull(t *testing.T) {
 				expectedCreateEvents := []store.Event{}
 				expectedDeleteEvents := []store.Event{}
 				if benchmarkImg.Tag != "" && benchmarkImg.Digest == "" {
-					expectedCreateEvents = append(expectedCreateEvents, store.Event{Type: store.CreateEvent, Key: benchmarkImg.String()})
-					expectedDeleteEvents = append(expectedDeleteEvents, store.Event{Type: store.DeleteEvent, Key: benchmarkImg.String()})
+					expectedCreateEvents = append(expectedCreateEvents, store.Event{
+						Type:      store.CreateEvent,
+						Reference: benchmarkImg.String(),
+						Digest:    expectedDescs[0].Digest,
+					})
+					expectedDeleteEvents = append(expectedDeleteEvents, store.Event{
+						Type:      store.DeleteEvent,
+						Reference: benchmarkImg.String(),
+						Digest:    expectedDescs[0].Digest,
+					})
 				}
 				for _, desc := range expectedDescs {
-					expectedCreateEvents = append(expectedCreateEvents, store.Event{Type: store.CreateEvent, Key: desc.Digest.String()})
-					expectedDeleteEvents = append(expectedDeleteEvents, store.Event{Type: store.DeleteEvent, Key: desc.Digest.String()})
+					expectedCreateEvents = append(expectedCreateEvents, store.Event{Type: store.CreateEvent, Digest: desc.Digest})
+					expectedDeleteEvents = append(expectedDeleteEvents, store.Event{Type: store.DeleteEvent, Digest: desc.Digest})
 				}
 
 				t.Log("Pulling image with CRI", benchmarkImg.String())
 				_, err = imageClient.PullImage(t.Context(), &runtimeapi.PullImageRequest{Image: &runtimeapi.ImageSpec{Image: benchmarkImg.String()}})
 				require.NoError(t, err)
 				testutil.EnsureEvents(t, eventCh, expectedCreateEvents)
-
-				t.Log("Index image")
-				idx := containerd.NewIndex()
-				err = idx.Walk(t.Context(), ctrd.Client(), benchmarkImg)
-				require.NoError(t, err)
-				dgsts, err := idx.Remove(t.Context(), benchmarkImg)
-				require.NoError(t, err)
-				require.Len(t, dgsts, 7)
 
 				t.Log("Store conformance")
 				imgs, err := ctrd.ListImages(t.Context())

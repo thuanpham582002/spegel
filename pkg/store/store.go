@@ -25,6 +25,18 @@ type Event struct {
 	Digest    digest.Digest
 }
 
+// Key returns the routing key represented by the event. Tag events use the
+// fully-qualified tag reference while content events use the content digest.
+func (e Event) Key() string {
+	if e.Reference != "" {
+		return e.Reference
+	}
+	if e.Digest != "" {
+		return e.Digest.String()
+	}
+	return ""
+}
+
 type Descriptor struct {
 	MediaType string
 	Digest    digest.Digest

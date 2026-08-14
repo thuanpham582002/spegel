@@ -12,6 +12,7 @@ import (
 	"github.com/containerd/typeurl/v2"
 	"github.com/go-openapi/testify/v2/require"
 	"github.com/opencontainers/go-digest"
+
 	"github.com/spegel-org/spegel/pkg/store"
 )
 

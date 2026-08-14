@@ -219,7 +219,13 @@ func registryCommand(ctx context.Context, args *RegistryCmd) error {
 	})
 
 	// Store
-	ctrd, err := containerd.NewContainerd(ctx, args.ContainerdSock, args.ContainerdNamespace, containerd.WithContentPath(args.ContainerdContentPath))
+	ctrd, err := containerd.NewContainerd(
+		ctx,
+		args.ContainerdSock,
+		args.ContainerdNamespace,
+		containerd.WithContentPath(args.ContainerdContentPath),
+		containerd.WithImageFilters(filters),
+	)
 	if err != nil {
 		return err
 	}
