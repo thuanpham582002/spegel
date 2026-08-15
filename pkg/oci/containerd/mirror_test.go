@@ -223,6 +223,9 @@ dial_timeout = '200ms'`,
 			createConfigPathDir: true,
 			prependExisting:     true,
 			existingFiles: map[string]string{
+				"registry.hla.prod.aiplatform.internal/hosts.toml": `server = "https://registry.hla.prod.aiplatform.internal"
+[host."https://registry.hla.prod.aiplatform.internal"]
+  capabilities = ["pull","resolve"]`,
 				"docker.io/hosts.toml": `server = 'https://registry-1.docker.io'
 
 [host.'http://example.com:30020']
@@ -240,6 +243,12 @@ client = ['/etc/certs/xxx/client.cert', '/etc/certs/xxx/client.key']`,
 				"docker.io/nested/cert.tls": "Foo Bar",
 			},
 			expectedFiles: map[string]string{
+				"_backup/registry.hla.prod.aiplatform.internal/hosts.toml": `server = "https://registry.hla.prod.aiplatform.internal"
+[host."https://registry.hla.prod.aiplatform.internal"]
+  capabilities = ["pull","resolve"]`,
+				"registry.hla.prod.aiplatform.internal/hosts.toml": `server = "https://registry.hla.prod.aiplatform.internal"
+[host."https://registry.hla.prod.aiplatform.internal"]
+  capabilities = ["pull","resolve"]`,
 				"_backup/docker.io/hosts.toml": `server = 'https://registry-1.docker.io'
 
 [host.'http://example.com:30020']
