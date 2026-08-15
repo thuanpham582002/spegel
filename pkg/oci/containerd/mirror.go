@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -42,7 +41,7 @@ func AddMirrorConfiguration(ctx context.Context, configPath string, mirroredRegi
 		return err
 	}
 
-	// Backup and clear configgurrationn.
+	// Backup and clear configuration.
 	err = os.MkdirAll(configPath, 0o755)
 	if err != nil {
 		return err
@@ -54,6 +53,16 @@ func AddMirrorConfiguration(ctx context.Context, configPath string, mirroredRegi
 	err = clearConfig(configPath)
 	if err != nil {
 		return err
+	}
+	// prependExisting means all existing registry configuration must remain
+	// active, not only configuration for registries that Spegel mirrors. The
+	// backup is intentionally kept in place so cleanup can still restore the
+	// exact pre-Spegel state.
+	if prependExisting {
+		err = os.CopyFS(configPath, os.DirFS(path.Join(configPath, backupDir)))
+		if err != nil {
+			return err
+		}
 	}
 
 	// Write mirror configuration
@@ -72,47 +81,6 @@ func AddMirrorConfiguration(ctx context.Context, configPath string, mirroredRegi
 				return err
 			}
 			if existingHosts != "" {
-				// If we are prepending we also want to keep files like certificates that may be referenced.
-				backupRegDir := path.Join(configPath, backupDir, mr.Host)
-				err = filepath.WalkDir(backupRegDir, func(path string, d fs.DirEntry, err error) error {
-					if err != nil {
-						return err
-					}
-					if d.IsDir() {
-						return nil
-					}
-					if d.Name() == "hosts.toml" {
-						return nil
-					}
-					src, err := os.Open(path)
-					if err != nil {
-						return err
-					}
-					defer src.Close()
-					relPath, err := filepath.Rel(backupRegDir, path)
-					if err != nil {
-						return err
-					}
-					dstPath := filepath.Join(configPath, mr.Host, relPath)
-					err = os.MkdirAll(filepath.Dir(dstPath), 0o755)
-					if err != nil {
-						return err
-					}
-					dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-					if err != nil {
-						return err
-					}
-					defer dst.Close()
-					_, err = io.Copy(dst, src)
-					if err != nil {
-						return err
-					}
-					return nil
-				})
-				if err != nil {
-					return err
-				}
-
 				templatedHosts = templatedHosts + "\n\n" + existingHosts
 				log.Info("prepending to existing containerd mirror configuration", "registry", mr.String())
 			}
