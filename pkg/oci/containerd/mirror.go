@@ -59,7 +59,7 @@ func AddMirrorConfiguration(ctx context.Context, configPath string, mirroredRegi
 	// backup is intentionally kept in place so cleanup can still restore the
 	// exact pre-Spegel state.
 	if prependExisting {
-		err = os.CopyFS(configPath, os.DirFS(path.Join(configPath, backupDir)))
+		err = restoreBackup(configPath)
 		if err != nil {
 			return err
 		}
@@ -319,6 +319,56 @@ func existingHostsMode(configPath string, parsedMirrorRegistry url.URL) (fs.File
 		return 0, err
 	}
 	return info.Mode().Perm(), nil
+}
+
+// restoreBackup copies the backed up registry configuration into the config path.
+// File and directory permissions are kept as they are in the backup, so restricted
+// files such as client keys referenced by hosts.toml stay restricted.
+func restoreBackup(configPath string) error {
+	backupDirPath := path.Join(configPath, backupDir)
+	return filepath.WalkDir(backupDirPath, func(srcPath string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		relPath, err := filepath.Rel(backupDirPath, srcPath)
+		if err != nil {
+			return err
+		}
+		if relPath == "." {
+			return nil
+		}
+		dstPath := filepath.Join(configPath, relPath)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch {
+		case info.IsDir():
+			err = os.Mkdir(dstPath, info.Mode().Perm())
+			if err != nil {
+				return err
+			}
+		case info.Mode().Type() == fs.ModeSymlink:
+			target, err := os.Readlink(srcPath)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, dstPath)
+		case info.Mode().IsRegular():
+			b, err := os.ReadFile(srcPath)
+			if err != nil {
+				return err
+			}
+			err = os.WriteFile(dstPath, b, info.Mode().Perm())
+			if err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("cannot restore %s with unsupported file type %s", srcPath, info.Mode().Type())
+		}
+		// Set permissions explicitly as the process umask is applied on create.
+		return os.Chmod(dstPath, info.Mode().Perm())
+	})
 }
 
 func dirExists(path string) (bool, error) {

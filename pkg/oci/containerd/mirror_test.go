@@ -504,6 +504,36 @@ Authorization = ['Basic Zm9vOmJhcg==']`
 	}
 }
 
+func TestMirrorConfigurationPrependKeepsUnmirroredFileModes(t *testing.T) {
+	t.Parallel()
+
+	registryConfigPath := filepath.Join(t.TempDir(), "certs.d")
+	unmirroredDir := filepath.Join(registryConfigPath, "registry.example.internal")
+	err := os.MkdirAll(unmirroredDir, 0o755)
+	require.NoError(t, err)
+	hostsToml := `server = "https://registry.example.internal"
+[host."https://registry.example.internal"]
+  capabilities = ["pull", "resolve"]
+  client = ["/etc/containerd/certs.d/registry.example.internal/client.cert", "/etc/containerd/certs.d/registry.example.internal/client.key"]`
+	err = os.WriteFile(filepath.Join(unmirroredDir, "hosts.toml"), []byte(hostsToml), 0o644)
+	require.NoError(t, err)
+	err = os.WriteFile(filepath.Join(unmirroredDir, "client.key"), []byte("key"), 0o600)
+	require.NoError(t, err)
+
+	err = AddMirrorConfiguration(t.Context(), registryConfigPath, []string{"https://foo.bar:5000"}, []string{"http://127.0.0.1:5000"}, true, true, nil)
+	require.NoError(t, err)
+
+	b, err := os.ReadFile(filepath.Join(unmirroredDir, "hosts.toml"))
+	require.NoError(t, err)
+	require.EqualT(t, hostsToml, string(b))
+	info, err := os.Stat(filepath.Join(unmirroredDir, "client.key"))
+	require.NoError(t, err)
+	require.EqualT(t, iofs.FileMode(0o600), info.Mode().Perm())
+	info, err = os.Stat(filepath.Join(registryConfigPath, backupDir, "registry.example.internal", "client.key"))
+	require.NoError(t, err)
+	require.EqualT(t, iofs.FileMode(0o600), info.Mode().Perm())
+}
+
 func TestExistingHosts(t *testing.T) {
 	t.Parallel()
 
