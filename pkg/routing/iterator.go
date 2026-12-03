@@ -61,12 +61,10 @@ func (it *Iterator) Add(peer Peer) {
 
 	peerCount := len(it.peers)
 	it.peers[peer.Host] = peer
-	if len(it.peers) != peerCount && len(it.peers) == 1 {
-		close(it.readyCh)
-		if it.closed {
-			it.exhaustedCh = make(chan any)
-		}
+	if len(it.peers) != peerCount && len(it.peers) == 1 && it.closed {
+		it.exhaustedCh = make(chan any)
 	}
+	it.updateReady()
 }
 
 // Remove removes a peer from the iterator.
@@ -79,12 +77,10 @@ func (it *Iterator) Remove(peer Peer) {
 	delete(it.peers, peer.Host)
 	delete(it.acquired, peer.Host)
 	delete(it.usage, peer.Host)
-	if len(it.peers) != peerCount && len(it.peers) == 0 {
-		it.readyCh = make(chan any)
-		if it.closed {
-			close(it.exhaustedCh)
-		}
+	if len(it.peers) != peerCount && len(it.peers) == 0 && it.closed {
+		close(it.exhaustedCh)
 	}
+	it.updateReady()
 }
 
 // Acquire gets the least used peer in the iterator.
@@ -110,11 +106,7 @@ func (it *Iterator) Acquire() (Peer, bool) {
 	}
 	it.usage[peer.Host] += 1
 	it.acquired[peer.Host] = nil
-
-	// No longer ready if all peers have been acquired.
-	if len(it.peers) == len(it.acquired) {
-		it.readyCh = make(chan any)
-	}
+	it.updateReady()
 
 	return peer, true
 }
@@ -125,11 +117,8 @@ func (it *Iterator) Release(peer Peer) {
 	it.mx.Lock()
 	defer it.mx.Unlock()
 
-	acquiredCount := len(it.acquired)
 	delete(it.acquired, peer.Host)
-	if len(it.acquired) != acquiredCount && len(it.acquired) == len(it.peers)-1 {
-		close(it.readyCh)
-	}
+	it.updateReady()
 }
 
 // Open indicates that the iterator is updating.
@@ -159,6 +148,22 @@ func (it *Iterator) Close() {
 	it.closed = true
 	if len(it.peers) == 0 {
 		close(it.exhaustedCh)
+	}
+}
+
+// updateReady makes the ready state match the peers. The iterator is ready
+// when at least one peer is not acquired. Caller must hold the lock.
+func (it *Iterator) updateReady() {
+	ready := len(it.peers) > len(it.acquired)
+	select {
+	case <-it.readyCh:
+		if !ready {
+			it.readyCh = make(chan any)
+		}
+	default:
+		if ready {
+			close(it.readyCh)
+		}
 	}
 }
 

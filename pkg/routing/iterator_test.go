@@ -131,3 +131,50 @@ func TestIterator(t *testing.T) {
 		require.EqualT(t, 5*time.Second, iter.TimeSinceUpdate())
 	})
 }
+
+func TestIteratorReadyTracksFreePeers(t *testing.T) {
+	t.Parallel()
+
+	a := Peer{Host: "a"}
+	b := Peer{Host: "b"}
+
+	// A peer added while every known peer is acquired makes the iterator ready.
+	iter := NewIterator()
+	iter.Add(a)
+	acquired, ok := iter.Acquire()
+	require.TrueT(t, ok)
+	testutil.RequireChannelOpen(t, iter.Ready())
+	iter.Add(b)
+	testutil.RequireChannelClosed(t, iter.Ready())
+
+	// Releasing a peer after the peer set grew keeps the iterator ready,
+	// so a cached iterator can be reused by the next lookup.
+	iter.Release(acquired)
+	testutil.RequireChannelClosed(t, iter.Ready())
+	first, ok := iter.Acquire()
+	require.TrueT(t, ok)
+	second, ok := iter.Acquire()
+	require.TrueT(t, ok)
+	require.NotEqualT(t, first.Host, second.Host)
+	testutil.RequireChannelOpen(t, iter.Ready())
+	iter.Release(first)
+	testutil.RequireChannelClosed(t, iter.Ready())
+	iter.Release(second)
+	testutil.RequireChannelClosed(t, iter.Ready())
+
+	// Removing the only free peer while the others are acquired makes the iterator not ready.
+	iter = NewIterator()
+	iter.Add(a)
+	iter.Add(b)
+	acquired, ok = iter.Acquire()
+	require.TrueT(t, ok)
+	testutil.RequireChannelClosed(t, iter.Ready())
+	free := a
+	if acquired.Host == a.Host {
+		free = b
+	}
+	iter.Remove(free)
+	testutil.RequireChannelOpen(t, iter.Ready())
+	iter.Release(acquired)
+	testutil.RequireChannelClosed(t, iter.Ready())
+}
